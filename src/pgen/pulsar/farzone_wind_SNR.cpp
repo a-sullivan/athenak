@@ -70,7 +70,7 @@ struct Params {
     bool cold_sheet;
     bool reset_b;
     bool blend_b;
-
+    bool cubic;
 
     //Regularization
     Real b;
@@ -131,23 +131,36 @@ void Hubble_velocity(Real x, Real y, Real z,
 
 }
 
-// |A_theta| inside the polar cap.  Linear + quadratic in sin(theta), with the two
+// |A_theta| inside the polar cap.  Linear + quadratic or linear + cubic in sin(theta), with the two
 // coefficients chosen so that BOTH the value and the slope match sqrt(sin^2+b) at
 // theta0 -- a C1 join instead of C0, which cuts the CT residual there ~4x.  Still
 // vanishes linearly on the axis, so B_phi ~ r_cyl and J_z stays finite.
 // Divides by sin(theta0): only call from the cap branches, which are unreachable
 // when theta0 == 0.
 KOKKOS_INLINE_FUNCTION
-Real A_cap(Real sintheta, Real s2, Real b, Real sin_theta0, Real sin2_theta0) {
+Real A_cap(Real sintheta, Real s2, Real b, Real sin_theta0, Real sin2_theta0, bool cubic) {
   const Real rt = sqrt(sin2_theta0 + b);
-  return sintheta*(sin2_theta0 + 2.0*b)/(sin_theta0*rt) - s2*b/(sin2_theta0*rt);
+  if (cubic){
+    const Real a  = (2.0*sin2_theta0 + 3.0*b)/(2.0*sin_theta0*rt);
+    const Real c  = -b/(2.0*sin_theta0*sin2_theta0*rt);
+    return sintheta*(a + c*s2);
+  } else{
+    return sintheta*(sin2_theta0 + 2.0*b)/(sin_theta0*rt) - s2*b/(sin2_theta0*rt);
+  }
+  
 }
 
 // C1 join for the pulsar cap of sin^4 theta wind
 KOKKOS_INLINE_FUNCTION
-Real A_cap_sin4(Real sintheta, Real s2, Real b, Real sin_theta0, Real sin2_theta0, Real sin4_theta0) {
+Real A_cap_sin4(Real sintheta, Real s2, Real b, Real sin_theta0, Real sin2_theta0, Real sin4_theta0, bool cubic) {
   const Real rt = sqrt(sin4_theta0 + b);
-  return sintheta*(2.0*b)/(sin_theta0*rt) + s2*(sin4_theta0-b)/(sin2_theta0*rt);
+  if (cubic){
+    const Real a  = (sin4_theta0 + 3.0*b)/(2.0*sin_theta0*rt);
+    const Real c  = (sin4_theta0 - b)/(2.0*sin_theta0*sin2_theta0*rt);
+    return sintheta*(a + c*s2);
+  } else{
+    return sintheta*(2.0*b)/(sin_theta0*rt) + s2*(sin4_theta0-b)/(sin2_theta0*rt);
+  }
 }
 
 
@@ -156,6 +169,7 @@ Real A_cap_sin4(Real sintheta, Real s2, Real b, Real sin_theta0, Real sin2_theta
 //large  chi requires the second branch
 KOKKOS_INLINE_FUNCTION
 Real wedge_factor(Real costheta, Real sintheta, Real chi, Real edge_width) {
+    if (sintheta < 1.0e-12) return (costheta >= 0.0) ? 1.0 : -1.0;  // on axis: cot(theta) -> ±inf
     const Real X = costheta/sintheta;                    // cot(theta)
     if (edge_width <= 0.0) {                             // original sharp profile
         if (chi <= 0.0) return (costheta >= 0.0) ? 1.0 : -1.0;
@@ -179,7 +193,7 @@ Real wedge_factor(Real costheta, Real sintheta, Real chi, Real edge_width) {
 
 // Angular shape of A_theta (dimensionless).  B_phi = B0*r_star*A_theta/r.
 KOKKOS_INLINE_FUNCTION
-Real A_theta_shape(Real costheta, Real sintheta, Real chi, Real b, Real theta0, Real edge_width, bool sin4) {
+Real A_theta_shape(Real costheta, Real sintheta, Real chi, Real b, Real theta0, Real edge_width, bool sin4, bool cubic) {
     const Real sin_chi     = sin(chi);
     const Real cos_chi     = cos(chi);
     const Real cos_theta0  = cos(theta0);
@@ -191,9 +205,9 @@ Real A_theta_shape(Real costheta, Real sintheta, Real chi, Real b, Real theta0, 
 
     if (costheta > cos_theta0) {   // north polar cap
         if (sin4) {
-            return A_cap_sin4(sintheta, s2, b, sin_theta0, sin2_theta0, sin4_theta0);
+            return A_cap_sin4(sintheta, s2, b, sin_theta0, sin2_theta0, sin4_theta0, cubic)*wedge_factor(costheta, sintheta, chi, edge_width);
         } else {
-            return A_cap(sintheta, s2, b, sin_theta0, sin2_theta0);
+            return A_cap(sintheta, s2, b, sin_theta0, sin2_theta0, cubic)*wedge_factor(costheta, sintheta, chi, edge_width);
         }
         
     } else if (costheta >= -cos_theta0) {             // current-sheet wedge
@@ -205,9 +219,9 @@ Real A_theta_shape(Real costheta, Real sintheta, Real chi, Real b, Real theta0, 
         
     } else {                                           // south polar cap
         if (sin4) {
-            return -A_cap_sin4(sintheta, s2, b, sin_theta0, sin2_theta0, sin4_theta0);
+            return A_cap_sin4(sintheta, s2, b, sin_theta0, sin2_theta0, sin4_theta0, cubic)*wedge_factor(costheta, sintheta, chi, edge_width);
         } else {
-            return -A_cap(sintheta, s2, b, sin_theta0, sin2_theta0);
+            return A_cap(sintheta, s2, b, sin_theta0, sin2_theta0, cubic)*wedge_factor(costheta, sintheta, chi, edge_width);
         }
     }
 }
@@ -218,7 +232,7 @@ void E_analytic(Real x, Real y, Real z,
            Real x0, Real y0, Real z0, 
            Real chi, Real B0, Real v_r_wind,
            Real r_star, Real r_interior, Real epsilon,
-           Real b, Real theta0, Real edge_width, bool sin4,
+           Real b, Real theta0, Real edge_width, bool sin4, bool cubic,
            Real &Ex, Real &Ey, Real &Ez) {
     const Real x_r = x - x0, y_r = y - y0, z_r = z - z0;
 
@@ -238,7 +252,7 @@ void E_analytic(Real x, Real y, Real z,
 
     const Real g = 1.0;
 
-    Real A_theta = A_theta_shape(costheta, sintheta, chi, b, theta0, edge_width, sin4);
+    Real A_theta = A_theta_shape(costheta, sintheta, chi, b, theta0, edge_width, sin4, cubic);
 
     Ex = A_theta*costheta*x_r/r_cyl*g*B0*r_star/r*v_r_wind;
     Ey = A_theta*costheta*y_r/r_cyl*g*B0*r_star/r*v_r_wind;
@@ -303,7 +317,7 @@ Real f_k_analytic(Real x, Real y, Real z,
            Real B_theta, 
            Real sigma, Real B0, Real v_r,
            Real r_star, Real r_interior, Real epsilon, 
-           Real b, Real chi, Real theta0, Real edge_width, bool sin4) {
+           Real b, Real chi, Real theta0, Real edge_width, bool sin4, bool cubic) {
 
             const Real x_r = x - x0, y_r = y - y0, z_r = z - z0;
 
@@ -315,7 +329,7 @@ Real f_k_analytic(Real x, Real y, Real z,
             const Real costheta = fmax(-1.0, fmin(1.0, z_r/r));
             const Real sintheta = sqrt(fmax(1.0-costheta*costheta, 0.0));
 
-            const Real A_th = A_theta_shape(costheta, sintheta, chi, b, theta0, edge_width, sin4);
+            const Real A_th = A_theta_shape(costheta, sintheta, chi, b, theta0, edge_width, sin4, cubic);
 
             const Real f_b_num = f_b(v_r, B0);
 
@@ -331,7 +345,7 @@ KOKKOS_INLINE_FUNCTION
 void A_vec_toroidal(Real x, Real y, Real z,
            Real x0, Real y0, Real z0, 
            Real chi, Real B0,  Real r_star, Real r_interior, Real epsilon, 
-           Real b, Real theta0, Real edge_width, bool sin4,
+           Real b, Real theta0, Real edge_width, bool sin4, bool cubic,
            Real &Ax, Real &Ay, Real &Az){
     const Real x_r = x - x0, y_r = y - y0, z_r = z - z0;
 
@@ -353,7 +367,7 @@ void A_vec_toroidal(Real x, Real y, Real z,
 
     const Real g=1.0;
 
-    Real A_theta = A_theta_shape(costheta, sintheta, chi, b, theta0, edge_width, sin4);
+    Real A_theta = A_theta_shape(costheta, sintheta, chi, b, theta0, edge_width, sin4, cubic);
 
 
     Ax = A_theta*costheta*x_r/r_cyl*g*B0*r_star;
@@ -418,7 +432,7 @@ void Source(Mesh *pm, const Real dt) {
   const Real gamma_wind = pw::P.gamma_wind;
   const bool cold_sheet = pw::P.cold_sheet;
   const bool sin4 = pw::P.sin4;
-
+  const bool cubic = pw::P.cubic;
 
   const int nscalars = P.nscalars;
   const Real gamma_max = P.gamma_max;
@@ -451,10 +465,10 @@ void Source(Mesh *pm, const Real dt) {
             if(r < r_blend_b){ 
                 Real Ax, Ay, Az, Ay_zP, Ay_zM, Az_yP, Az_yM;
 
-                pw::A_vec_toroidal(xf, yc + 0.5*dx2, zc, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Az_yP = Az;
-                pw::A_vec_toroidal(xf, yc - 0.5*dx2, zc, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Az_yM = Az;
-                pw::A_vec_toroidal(xf, yc, zc + 0.5*dx3, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Ay_zP = Ay;
-                pw::A_vec_toroidal(xf, yc, zc - 0.5*dx3, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Ay_zM = Ay;
+                pw::A_vec_toroidal(xf, yc + 0.5*dx2, zc, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Az_yP = Az;
+                pw::A_vec_toroidal(xf, yc - 0.5*dx2, zc, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Az_yM = Az;
+                pw::A_vec_toroidal(xf, yc, zc + 0.5*dx3, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Ay_zP = Ay;
+                pw::A_vec_toroidal(xf, yc, zc - 0.5*dx3, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Ay_zM = Ay;
                 
                 Real blend = (r_blend - r_star > 0.0) ? fmin((r_blend-r)/(r_blend-r_star),1.0) : 1.0;
                 Real blend_smooth = blend*blend*(3.0-2.0*blend);
@@ -490,10 +504,10 @@ void Source(Mesh *pm, const Real dt) {
             if (r < r_blend_b){
                 Real Ax, Ay, Az, Ax_zP, Ax_zM, Az_xP, Az_xM;
 
-                pw::A_vec_toroidal(xc + 0.5*dx1, yf, zc, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Az_xP = Az;
-                pw::A_vec_toroidal(xc - 0.5*dx1, yf, zc, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Az_xM = Az;
-                pw::A_vec_toroidal(xc, yf, zc + 0.5*dx3, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Ax_zP = Ax;
-                pw::A_vec_toroidal(xc, yf, zc - 0.5*dx3, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Ax_zM = Ax;
+                pw::A_vec_toroidal(xc + 0.5*dx1, yf, zc, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Az_xP = Az;
+                pw::A_vec_toroidal(xc - 0.5*dx1, yf, zc, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Az_xM = Az;
+                pw::A_vec_toroidal(xc, yf, zc + 0.5*dx3, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Ax_zP = Ax;
+                pw::A_vec_toroidal(xc, yf, zc - 0.5*dx3, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Ax_zM = Ax;
 
                 Real blend = (r_blend - r_star > 0.0) ? fmin((r_blend-r)/(r_blend-r_star),1.0) : 1.0;
                 Real blend_smooth = blend*blend*(3.0-2.0*blend);
@@ -529,10 +543,10 @@ void Source(Mesh *pm, const Real dt) {
             if (r<r_blend_b){
                 Real Ax, Ay, Az, Ax_yP, Ax_yM, Ay_xP, Ay_xM;
 
-                pw::A_vec_toroidal(xc + 0.5*dx1, yc, zf, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Ay_xP = Ay;
-                pw::A_vec_toroidal(xc - 0.5*dx1, yc, zf, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Ay_xM = Ay;
-                pw::A_vec_toroidal(xc, yc + 0.5*dx2, zf , x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Ax_yP = Ax;
-                pw::A_vec_toroidal(xc, yc - 0.5*dx2, zf , x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Ax_yM = Ax;
+                pw::A_vec_toroidal(xc + 0.5*dx1, yc, zf, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Ay_xP = Ay;
+                pw::A_vec_toroidal(xc - 0.5*dx1, yc, zf, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Ay_xM = Ay;
+                pw::A_vec_toroidal(xc, yc + 0.5*dx2, zf , x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Ax_yP = Ax;
+                pw::A_vec_toroidal(xc, yc - 0.5*dx2, zf , x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Ax_yM = Ax;
 
                 Real blend = (r_blend - r_star > 0.0) ? fmin((r_blend-r)/(r_blend-r_star),1.0) : 1.0;
                 Real blend_smooth = blend*blend*(3.0-2.0*blend);
@@ -589,7 +603,7 @@ void Source(Mesh *pm, const Real dt) {
             Real pfloor = fmax(pfloor_original, B_sqr/(2*gamma_wind*gamma_wind)*beta_min);
 
 
-            Real f_k = pw::f_k_analytic(xc, yc, zc, x0, y0, z0, B_loc, sigma0, B0, v_r_wind, r_star, r_interior, epsilon, b, chi, theta0, edge_width, sin4);
+            Real f_k = pw::f_k_analytic(xc, yc, zc, x0, y0, z0, B_loc, sigma0, B0, v_r_wind, r_star, r_interior, epsilon, b, chi, theta0, edge_width, sin4, cubic);
             Real gamma_wind_set = gamma_wind;
 
             Real h =1.0;
@@ -727,6 +741,7 @@ void EfieldMask(Mesh *pm){
         const Real v_r_wind = pw::P.v_r_wind;
         const Real gamma_wind = pw::P.gamma_wind;
         const bool sin4 = pw::P.sin4;
+        const bool cubic = pw::P.cubic;
         //if (Om_t == 0.0) return;
         par_for("emf_e1", DevExeSpace(), 0,pack->nmb_thispack-1, ks,ke+1, js,je+1, is,ie,
             KOKKOS_LAMBDA(int m, int k, int j, int i) {
@@ -740,7 +755,7 @@ void EfieldMask(Mesh *pm){
                 Real blend_smooth = blend*blend*(3.0-2.0*blend);
                 //const Real bz = 0.5*(b0.x3f(m,k,j-1,i) + b0.x3f(m,k,j,i));
                 Real E1, E2, E3;
-                E_analytic(dx, dy, dz, 0.0, 0.0, 0.0, chi, B0, v_r_wind, r_star, r_interior, epsilon, b, theta0, edge_width, sin4, E1, E2, E3);
+                E_analytic(dx, dy, dz, 0.0, 0.0, 0.0, chi, B0, v_r_wind, r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, E1, E2, E3);
                 e1(m,k,j,i) = E1*blend_smooth+(1.0-blend_smooth)*e1(m,k,j,i);
         });
 
@@ -755,7 +770,7 @@ void EfieldMask(Mesh *pm){
                 Real blend = (r_blend - r_star > 0.0) ? fmin((r_blend-r)/(r_blend-r_star),1.0) : 1.0;
                 Real blend_smooth = blend*blend*(3.0-2.0*blend);
                 Real E1, E2, E3;
-                E_analytic(dx, dy, dz, 0.0, 0.0, 0.0, chi, B0, v_r_wind, r_star, r_interior, epsilon, b, theta0, edge_width, sin4, E1, E2, E3);
+                E_analytic(dx, dy, dz, 0.0, 0.0, 0.0, chi, B0, v_r_wind, r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, E1, E2, E3);
                 e2(m,k,j,i) = E2*blend_smooth+(1.0-blend_smooth)*e2(m,k,j,i);
         });
 
@@ -770,7 +785,7 @@ void EfieldMask(Mesh *pm){
                 Real blend = (r_blend - r_star > 0.0) ? fmin((r_blend-r)/(r_blend-r_star),1.0) : 1.0;
                 Real blend_smooth = blend*blend*(3.0-2.0*blend);
                 Real E1, E2, E3;
-                E_analytic(dx, dy, dz, 0.0, 0.0, 0.0, chi, B0, v_r_wind, r_star, r_interior, epsilon, b, theta0, edge_width, sin4, E1, E2, E3);
+                E_analytic(dx, dy, dz, 0.0, 0.0, 0.0, chi, B0, v_r_wind, r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, E1, E2, E3);
                 e3(m,k,j,i) = E3*blend_smooth+(1.0-blend_smooth)*e3(m,k,j,i);
         });
 
@@ -864,7 +879,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart){
     user_reset_srcs = pin->GetOrAddBoolean("problem","user_reset_srcs", true); 
     // read the parameters from inside the input file
 
-    // neutron star paremeters
+    // neutron star parameters
     pw::P.r_star = pin->GetOrAddReal("problem", "r_star", 1.0);
     pw::P.chi = pin->GetOrAddReal("problem", "chi", 0.0);
     //pw::P.Omega = pin->GetOrAddReal("problem", "Omega", 0.0);
@@ -896,6 +911,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart){
     pw::P.r_interior = pw::P.frac_star * pw::P.r_star;
     pw::P.edge_width = pin->GetOrAddReal("problem", "edge_width", 0.0);
     // want w << tan chi roughly
+    pw::P.cubic = pin->GetOrAddBoolean("problem", "cubic", false); // whether the A_cap profile is cubic in sintheta or squared
 
     //geometry
     pw::P.x0 = pin->GetOrAddReal("problem", "x0", 0.0);
@@ -1004,6 +1020,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart){
         const Real edge_width = pw::P.edge_width;
         const bool cold_sheet = pw::P.cold_sheet;
         const bool sin4 = pw::P.sin4;
+        const bool cubic = pw::P.cubic;
 
 
         const Real chi = pw::P.chi;
@@ -1041,10 +1058,10 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart){
             }
             Real Ax, Ay, Az, Ay_zP, Ay_zM, Az_yP, Az_yM;
             if (r < r_vac) {
-                pw::A_vec_toroidal(xf, yc + 0.5*dx2, zc, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Az_yP = Az;
-                pw::A_vec_toroidal(xf, yc - 0.5*dx2, zc, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Az_yM = Az;
-                pw::A_vec_toroidal(xf, yc, zc + 0.5*dx3, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Ay_zP = Ay;
-                pw::A_vec_toroidal(xf, yc, zc - 0.5*dx3, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Ay_zM = Ay;
+                pw::A_vec_toroidal(xf, yc + 0.5*dx2, zc, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Az_yP = Az;
+                pw::A_vec_toroidal(xf, yc - 0.5*dx2, zc, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Az_yM = Az;
+                pw::A_vec_toroidal(xf, yc, zc + 0.5*dx3, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Ay_zP = Ay;
+                pw::A_vec_toroidal(xf, yc, zc - 0.5*dx3, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Ay_zM = Ay;
 
                 bf.x1f(m, k, j, ifc) = pw::Bx_from_A(Az_yP, Az_yM, Ay_zP, Ay_zM, dx2, dx3);   
             } else {
@@ -1079,10 +1096,10 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart){
 
 
             if (r < r_vac){
-                pw::A_vec_toroidal(xc + 0.5*dx1, yf, zc, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Az_xP = Az;
-                pw::A_vec_toroidal(xc - 0.5*dx1, yf, zc, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Az_xM = Az;
-                pw::A_vec_toroidal(xc, yf, zc + 0.5*dx3, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Ax_zP = Ax;
-                pw::A_vec_toroidal(xc, yf, zc - 0.5*dx3, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Ax_zM = Ax;
+                pw::A_vec_toroidal(xc + 0.5*dx1, yf, zc, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Az_xP = Az;
+                pw::A_vec_toroidal(xc - 0.5*dx1, yf, zc, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Az_xM = Az;
+                pw::A_vec_toroidal(xc, yf, zc + 0.5*dx3, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Ax_zP = Ax;
+                pw::A_vec_toroidal(xc, yf, zc - 0.5*dx3, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Ax_zM = Ax;
                 bf.x2f(m, k, jfc, i) = pw::By_from_A(Ax_zP, Ax_zM, Az_xP, Az_xM, dx3, dx1);
             } else {
                 bf.x2f(m, k, jfc, i) = 0.0;
@@ -1110,10 +1127,10 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart){
 
                 Real Ax, Ay, Az, Ax_yP, Ax_yM, Ay_xP, Ay_xM;
 
-                pw::A_vec_toroidal(xc + 0.5*dx1, yc, zf, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Ay_xP = Ay;
-                pw::A_vec_toroidal(xc - 0.5*dx1, yc, zf, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Ay_xM = Ay;
-                pw::A_vec_toroidal(xc, yc + 0.5*dx2, zf , x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Ax_yP = Ax;
-                pw::A_vec_toroidal(xc, yc - 0.5*dx2, zf , x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, Ax, Ay, Az); Ax_yM = Ax;
+                pw::A_vec_toroidal(xc + 0.5*dx1, yc, zf, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Ay_xP = Ay;
+                pw::A_vec_toroidal(xc - 0.5*dx1, yc, zf, x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Ay_xM = Ay;
+                pw::A_vec_toroidal(xc, yc + 0.5*dx2, zf , x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Ax_yP = Ax;
+                pw::A_vec_toroidal(xc, yc - 0.5*dx2, zf , x0, y0, z0, chi, B0,  r_star, r_interior, epsilon, b, theta0, edge_width, sin4, cubic, Ax, Ay, Az); Ax_yM = Ax;
 
                 bf.x3f(m, kfc, j, i)  = pw::Bz_from_A(Ay_xP, Ay_xM, Ax_yP, Ax_yM, dx1, dx2);
             } else {
@@ -1159,7 +1176,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart){
                 Real pfloor = fmax(pfloor_original, B_sqr/(2.0*gamma_wind*gamma_wind)*beta_min);
 
 
-                Real f_k = pw::f_k_analytic(xc, yc, zc, x0, y0, z0, B_loc, sigma0, B0, v_r_wind, r_star, r_interior, epsilon, b, chi, theta0, edge_width, sin4);
+                Real f_k = pw::f_k_analytic(xc, yc, zc, x0, y0, z0, B_loc, sigma0, B0, v_r_wind, r_star, r_interior, epsilon, b, chi, theta0, edge_width, sin4, cubic);
                 Real gamma_wind_set = gamma_wind;
 
                 const Real h = 1.0;
