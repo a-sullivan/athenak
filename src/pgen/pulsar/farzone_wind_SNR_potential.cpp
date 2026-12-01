@@ -110,8 +110,19 @@ struct Params {
     Real vac_smooth; // the smoothness of the exponential drop in magnetic field from pulsar wind region to vacuum region
 
     // AMR
-    Real r_center_refine;
-    int center_refine_levels;
+    Real amr_r_lmax;
+    int amr_lmax;
+    Real amr_ratio;
+    bool ts_refine;
+    int ts_level;
+    Real ts_gam_hi, ts_gam_lo; // above ts_gam_hi, treat a cell as upstream, and below ts_gam_lo treat as downstream pw
+    Real ts_rmin, ts_rmax; // minimum and maximum radius to refine to the ts_level if the termination shock is between these radiuu
+    Real ts_tstart; //turn on termination shock tracking
+    bool pw_shock_refine;
+    int pw_shock_level;
+    Real pw_scal_thresh;
+
+
 
 };
 static Params P;
@@ -985,7 +996,7 @@ void ResetMask(Mesh *pm, const Real dt){
     ClampScalars(pm);
 }
 
-// refinement condition which is currently unused
+// refinement condition
 void RefinementCondition(MeshBlockPack* pmbp) {
     auto &refine_flag = pmbp->pmesh->pmr->refine_flag;
     int nmb           = pmbp->nmb_thispack;
@@ -993,30 +1004,117 @@ void RefinementCondition(MeshBlockPack* pmbp) {
     int &is = indcs.is, nx1 = indcs.nx1;
     int &js = indcs.js, nx2 = indcs.nx2;
     int &ks = indcs.ks, nx3 = indcs.nx3;
-    const int nkji = nx3 * nx2 * nx1;
-    const int nji  = nx2 * nx1;
+    int ng = indcs.ng;
+    // loop over interior + ghost zones: ghosts give a ~4-cell margin, so a block is
+    // tagged slightly before the shock actually enters it
+    const int n1 = nx1 + 2*ng, n2 = nx2 + 2*ng, n3 = nx3 + 2*ng;
+    const int nji = n2*n1, nkji = n3*nji;
     int mbs       = pmbp->pmesh->gids_eachrank[global_variable::my_rank];
-    auto &u0     = pmbp->pmhd->u0;
+    auto &w0     = pmbp->pmhd->w0;
     auto &size = pmbp->pmb->mb_size;
     auto &mblev   = pmbp->pmb->mb_lev;
-    const Real x0=P.x0, y0=P.y0, z0=P.z0, r_star=P.r_star;
-    const Real r_center_refine = P.r_center_refine;
-    const int tgt = pmbp -> pmesh->root_level + P.center_refine_levels;
+    const Real x0=P.x0, y0=P.y0, z0=P.z0, 
+    const int  root   = pmbp->pmesh->root_level;
+    const Real amr_r_lmax = P.amr_r_lmax;
+    const int amr_lmax = P.amr_lmax;
+    const Real ratio = P.amr_ratio;
 
-    par_for("farzone_ref", DevExeSpace(), 0, nmb-1, KOKKOS_LAMBDA(int m) {
+    const bool ts_on = P.ts_refine && ( pmbp->pmesh->time>=P.ts_tstart);
+    const int ts_level = P.ts_level;
+    const Real u2_hi = SQR(P.ts_gam_hi) -1.0; // sqr of 4 velocity
+    const Real u2_lo = SQR(P.ts_gam_lo) -1.0;
+    const Real ts_rmax = P.ts_rmax;
+    const Real ts_rmin = P.ts_rmin;
+    const bool pw_shock_refine = P.pw_shock_refine;
+    const int pw_shock_level = P.pw_shock_level;
+    const Real pw_scal_thresh = P.pw_scal_thresh;
+
+    par_for_outer("farzone_ref", DevExeSpace(), 0, 0, 0, (nmb-1),
+    KOKKOS_LAMBDA(TeamMember_t tmember, const int m) {
         const auto sz = size.d_view(m);
         // distance from the pulsar to the nearest point of this block (point-to-AABB):
-        // zero in any direction where the block straddles the center
         const Real dx = fmax(fmax(x0 - sz.x1max, sz.x1min - x0), 0.0);
         const Real dy = fmax(fmax(y0 - sz.x2max, sz.x2min - y0), 0.0);
         const Real dz = fmax(fmax(z0 - sz.x3max, sz.x3min - z0), 0.0);
-        if (sqrt(dx*dx + dy*dy + dz*dz) >= r_center_refine) return;   // do not refine outside this radius
+        const Real dmin = sqrt(dx*dx + dy*dy + dz*dz);
+        // distance from pulsar to the farthest point of this bloack
+        const Real dx_f = fmax(fabs(sz.x1min - x0), fabs(x0 - sz.x1max));
+        const Real dy_f = fmax(fabs(sz.x2min - y0), fabs(y0 - sz.x2max));
+        const Real dz_f = fmax(fabs(sz.x3min - z0), fabs(z0 - sz.x3max));
+        const Real dmax = sqrt(dx_f*dx_f + dy_f*dy_f + dz_f*dz_f);
 
+
+        // first do spherical ladder
+        int tgt = 0;
+        Real r_l = amr_r_lmax;
+        for (int l = amr_lmax; l>=1; --l){
+            if (dmin < r_l){ tgt = l; break;}
+            r_l *= ratio;
+                
+        }
+
+        // next to shocked pulsar wind
+        if (pw_shock_refine) {
+            Real scal_max;
+            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tmember, nkji),
+            [=](const int idx, Real &scalmax) {
+                const int k = idx/nji;
+                const int j = (idx-k*nji)/n1;
+                const int i = idx-k*nji-j*n1;
+                const Real scal = w0(m, IYF, k, j, i);
+                scalmax = fmax(scalmax, scal);
+            }, Kokkos::Max<Real>(scal_max));
+            if (scal_max > pw_scal_thresh && pw_shock_level > tgt) tgt =  pw_shock_level;
+
+        }
+
+        // next do termination shock tracking
+        if (ts_on && (tgt < ts_level) && (dmax >ts_rmin) && (dmin < ts_rmax)){
+            Real u2max, u2min;
+            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tmember, nkji),
+            [=](const int idx, Real &umax) {
+                const int k = idx/nji;
+                const int j = (idx-k*nji)/n1;
+                const int i = idx-k*nji-j*n1;
+                const Real x = CellCenterX(i-is, nx1, sz.x1min, sz.x1max) - x0;
+                const Real y = CellCenterX(j-js, nx2, sz.x2min, sz.x2max) - y0;
+                const Real z = CellCenterX(k-ks, nx3, sz.x3min, sz.x3max) - z0;
+                const Real r = sqrt(x*x + y*y + z*z);
+                if (r > ts_rmin && r <ts_rmax){
+                    const Real u2 = SQR(w0(m, IVX, k, j, i)) + SQR(w0(m,IVY,k,j,i))
+                        + SQR(w0(m,IVZ,k,j,i));
+                    umax = fmax(umax, u2);
+                }
+            }, Kokkos::Max<Real>(u2max));
+            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tmember, nkji),
+            [=](const int idx, Real &umin) {
+                const int k = idx/nji;
+                const int j = (idx-k*nji)/n1;
+                const int i = idx-k*nji-j*n1;
+                const Real x = CellCenterX(i-is, nx1, sz.x1min, sz.x1max) - x0;
+                const Real y = CellCenterX(j-js, nx2, sz.x2min, sz.x2max) - y0;
+                const Real z = CellCenterX(k-ks, nx3, sz.x3min, sz.x3max) - z0;
+                const Real r = sqrt(x*x + y*y + z*z);
+                if (r > ts_rmin && r <ts_rmax){
+                    const Real u2 = SQR(w0(m, IVX, k, j, i)) + SQR(w0(m,IVY,k,j,i))
+                        + SQR(w0(m,IVZ,k,j,i));
+                    umin = fmin(umin, u2);
+                }
+            }, Kokkos::Min<Real>(u2min));
+            if ((u2max > u2_hi) && (u2min < u2_lo) && (tgt < ts_level)) tgt =ts_level;
+        }
+
+        
+        
+
+        const int lev = mblev.d_view(m) - root;
         int &flag = refine_flag.d_view(m + mbs);
-        if (mblev.d_view(m) < tgt) {
+        if (lev < tgt) {
         flag = 1;                      // climb to the target
-        } else if (flag < 0) {
-        flag = 0;                      // veto derefinement, but do not veto a +1
+        } else if (lev > tgt) {
+        flag = -1;                      // de-refine
+        } else {
+        flag = 0; 
         }
   });
 
@@ -1153,9 +1251,46 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart){
     //    }
     //}
 
-    //manual AMR (not implemented currently)
-    //pw::P.r_center_refine = pin->GetOrAddReal("amr_criterion1", "r_center_refine", 0.0);
-    //pw::P.center_refine_levels = pin->GetOrAddInteger("amr_criterion1", "center_refine_levels", 0);
+    //manual AMR 
+    // user AMR: active when <amr_criterion0> method = user
+    const bool user_amr = pin->DoesBlockExist("amr_criterion0") &&
+        (pin->GetString("amr_criterion0", "method").compare("user") == 0);
+    if (user_amr){
+        pw::P.amr_r_lmax = pin->GetOrAddReal("amr_criterion0", "amr_r_lmax", 0.02);
+        pw::P.amr_lmax = pin->GetOrAddInteger("amr_criterion0", "amr_lmax", 8);
+        pw::P.amr_ratio = pin->GetOrAddReal("amr_criterion0", "amr_ratio", 2.0);
+        pw::P.ts_refine =pin->GetOrAddBoolean("amr_criterion0", "ts_refine", true);
+        pw::P.ts_level = pin->GetOrAddInteger("amr_criterion0", "ts_level", 6);
+        pw::P.ts_gam_hi = pin->GetOrAddReal("amr_criterion0", "ts_gam_hi", 5.0);
+        pw::P.ts_gam_lo = pin->GetOrAddReal("amr_criterion0", "ts_gam_lo", 2.0);
+        pw::P.ts_rmin = pin->GetOrAddReal("amr_criterion0", "ts_rmin", 0.08);
+        pw::P.ts_rmax = pin->GetOrAddReal("amr_criterion0", "ts_rmax", 0.4);
+        pw::P.ts_tstart = pin->GetOrAddReal("amr_criterion0", "ts_tstart", 2.0);
+        pw::P.pw_shock_refine = pin->GetOrAddBoolean("amr_criterion0", "pw_shock_refine", true);
+        if (pw::P.nscalars==0 && pw::P.pw_shock_refine) {
+            std::cout << "### WARNING in " << __FILE__ << " at line " << __LINE__ << std::endl
+            << "pw_shock_refine set to true while nscalars = 0" << std::endl;
+            std::cout <<  "Overriding and setting pw_shock_refine = false while nscalars=0" << std::endl; 
+            pw::P.pw_shock_refine = false;
+        }
+
+
+
+        
+        pw::P.pw_shock_level = pin->GetOrAddInteger("amr_criterion0", "pw_shock_level", 4);
+        pw::P.pw_scal_thresh = pin->GetOrAddReal("amr_criterion0", "pw_scal_thresh", 1.e-3);
+
+        const int nlev = pmy_mesh_->max_level - pmy_mesh_->root_level;
+        if (pw::P.amr_lmax > nlev || pw::P.ts_level > nlev || pw::P.pw_shock_level > nlev) {
+            std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                  << std::endl << "amr_lmax/ts_level/pw_shock_level exceed num_levels-1 = " << nlev
+                  << std::endl;
+            std::exit(EXIT_FAILURE);
+        }
+
+        
+        
+    }
 
     auto *pmbp = pmy_mesh_->pmb_pack;
     if (!pmbp || !pmbp->pmhd) return; //i.e. do not go any further if class variables are not defined
@@ -1433,7 +1568,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart){
 
     if (pw::P.scalpotential) pgen_final_func = &pw::FreePhiTable;
     
-    //if (user_amr) user_ref_func = &pw::RefinementCondition;
+    if (user_amr) user_ref_func = &pw::RefinementCondition;
     if (user_srcs) user_srcs_func = &pw::Source;
 
     if (user_esrcs) {
