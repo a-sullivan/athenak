@@ -1013,7 +1013,7 @@ void RefinementCondition(MeshBlockPack* pmbp) {
     auto &w0     = pmbp->pmhd->w0;
     auto &size = pmbp->pmb->mb_size;
     auto &mblev   = pmbp->pmb->mb_lev;
-    const Real x0=P.x0, y0=P.y0, z0=P.z0, 
+    const Real x0=P.x0, y0=P.y0, z0=P.z0; 
     const int  root   = pmbp->pmesh->root_level;
     const Real amr_r_lmax = P.amr_r_lmax;
     const int amr_lmax = P.amr_lmax;
